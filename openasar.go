@@ -65,6 +65,9 @@ func (di *DiscordInstall) IsOpenAsar() (retBool bool) {
 
 func (di *DiscordInstall) InstallOpenAsar() error {
 	PreparePatch(di)
+	if err := di.refresh(); err != nil {
+		return err
+	}
 
 	if di.IsOpenAsar() {
 		return errors.New("OpenAsar is already installed")
@@ -122,6 +125,9 @@ func (di *DiscordInstall) InstallOpenAsar() error {
 
 func (di *DiscordInstall) UninstallOpenAsar() error {
 	PreparePatch(di)
+	if err := di.refresh(); err != nil {
+		return err
+	}
 
 	dir := path.Join(di.appPath, "..")
 	// .original is our old name

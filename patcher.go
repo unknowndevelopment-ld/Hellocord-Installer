@@ -8,10 +8,13 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	path "path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/ProtonMail/go-appdir"
@@ -64,17 +67,40 @@ type DiscordInstall struct {
 	isOpenAsar       *bool
 }
 
+func (di *DiscordInstall) refresh() error {
+	if runtime.GOOS != "windows" {
+		return nil
+	}
+	current := ParseDiscord(di.path, di.branch)
+	if current == nil {
+		return fmt.Errorf("Could not find a current Discord install at %q. Restart Discord to finish updating, then try again.", di.path)
+	}
+	di.appPath = current.appPath
+	di.isPatched = current.isPatched
+	di.isOpenAsar = nil
+	return nil
+}
+
 //region Patch
 
 func patchAppAsar(dir string, isSystemElectron bool) (err error) {
 	appAsar := path.Join(dir, "app.asar")
 	_appAsar := path.Join(dir, "_app.asar")
 
+	isLoader, err := isEquicordLoaderAppAsar(appAsar)
+	if err != nil {
+		return err
+	}
+	if isLoader {
+		return ErrMissingOriginalAppAsar
+	}
+
 	var renamesDone [][]string
 	defer func() {
 		if err != nil && len(renamesDone) > 0 {
 			Log.Error("Failed to patch. Undoing partial patch")
-			for _, rename := range renamesDone {
+			for i := len(renamesDone) - 1; i >= 0; i-- {
+				rename := renamesDone[i]
 				if innerErr := os.Rename(rename[1], rename[0]); innerErr != nil {
 					Log.Error("Failed to undo partial patch. This install is probably bricked.", innerErr)
 				} else {
@@ -119,6 +145,9 @@ func (di *DiscordInstall) patch() error {
 	}
 
 	PreparePatch(di)
+	if err := di.refresh(); err != nil {
+		return err
+	}
 
 	if di.isPatched {
 		Log.Info(di.path, "is already patched. Unpatching first...")
@@ -126,7 +155,7 @@ func (di *DiscordInstall) patch() error {
 			if errors.Is(err, os.ErrPermission) {
 				return err
 			}
-			return errors.New("patch: Failed to unpatch already patched install '" + di.path + "':\n" + err.Error())
+			return fmt.Errorf("patch: Failed to unpatch already patched install %q:\n%w", di.path, err)
 		}
 	}
 
@@ -208,7 +237,8 @@ func isEquicordLoaderAppAsar(appAsar string) (bool, error) {
 		if packageErr != nil {
 			return false, nil
 		}
-		return bytes.Contains(packageJSON, []byte(PackageJson)) && bytes.Contains(index, []byte(EquicordDirectory)), nil
+		loaderPath, _ := json.Marshal(EquicordDirectory)
+		return bytes.Contains(packageJSON, []byte(PackageJson)) && bytes.Contains(index, loaderPath), nil
 	}
 	if stat.Size() > 128*1024 {
 		return false, nil
@@ -225,24 +255,27 @@ func cleanupDesyncedPatchedInstall(dir string, isSystemElectron bool) (bool, err
 	_appAsar := path.Join(dir, "_app.asar")
 
 	isLoader, err := isEquicordLoaderAppAsar(appAsar)
-	if err != nil {
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return false, err
 	}
-	if isLoader {
-		return false, nil
-	}
-
-	Log.Warn("Detected a patched install with a non-Equicord app.asar. Discord was likely updated while patched; removing stale _app.asar")
 
 	if _, statErr := os.Stat(_appAsar); errors.Is(statErr, os.ErrNotExist) {
 		if isLoader {
 			return false, ErrMissingOriginalAppAsar
+		}
+		if err != nil {
+			return false, err
 		}
 		// No loader and no backup means this install is already unpatched.
 		return true, nil
 	} else if statErr != nil {
 		return false, statErr
 	}
+	if isLoader || errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+
+	Log.Warn("Detected a patched install with a non-Equicord app.asar. Discord was likely updated while patched; removing stale _app.asar")
 
 	if err = os.Remove(_appAsar); err != nil {
 		return false, CheckIfErrIsCauseItsBusyRn(err)
@@ -272,7 +305,8 @@ func unpatchAppAsar(dir string, isSystemElectron bool) (errOut error) {
 	defer func() {
 		if errOut != nil && len(renamesDone) > 0 {
 			Log.Error("Failed to unpatch. Undoing partial unpatch")
-			for _, rename := range renamesDone {
+			for i := len(renamesDone) - 1; i >= 0; i-- {
+				rename := renamesDone[i]
 				if innerErr := os.Rename(rename[1], rename[0]); innerErr != nil {
 					Log.Error("Failed to undo partial unpatch. This install is probably bricked.", innerErr)
 				} else {
@@ -288,12 +322,14 @@ func unpatchAppAsar(dir string, isSystemElectron bool) (errOut error) {
 
 	Log.Debug("Deleting", appAsar)
 	if err := os.Rename(appAsar, appAsarTmp); err != nil {
-		err = CheckIfErrIsCauseItsBusyRn(err)
-		Log.Error(err.Error())
-		errOut = err
-		return
+		if !errors.Is(err, os.ErrNotExist) {
+			errOut = CheckIfErrIsCauseItsBusyRn(err)
+			Log.Error(errOut.Error())
+			return
+		}
+	} else {
+		renamesDone = append(renamesDone, []string{appAsar, appAsarTmp})
 	}
-	renamesDone = append(renamesDone, []string{appAsar, appAsarTmp})
 
 	Log.Debug("Renaming", _appAsar, "to", appAsar)
 	if err := os.Rename(_appAsar, appAsar); err != nil {
@@ -321,6 +357,9 @@ func (di *DiscordInstall) unpatch() error {
 	Log.Info("Unpatching " + di.path + "...")
 
 	PreparePatch(di)
+	if err := di.refresh(); err != nil {
+		return err
+	}
 
 	if di.isSystemElectron {
 		if err := unpatchAppAsar(di.path, true); err != nil {
